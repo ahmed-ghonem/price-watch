@@ -1,0 +1,423 @@
+{
+  "name": "Price Watch — رصد أسعار المنافسين",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "d983d98420d98ad9",
+      "name": "كل يوم 8 الصبح",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -520,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://raw.githubusercontent.com/ahmed-ghonem/price-watch/main/products.csv",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 30000
+        },
+        "sendHeaders": false,
+        "sendQuery": false
+      },
+      "id": "d8acd98ad8a820d9",
+      "name": "جيب قائمة الأصناف",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -300,
+        320
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) بيقرا ملف products.csv اللي جاي من الريبو ويطلع صنف لكل متجر\nconst first = $input.first().json;\nconst text = typeof first.data === 'string' ? first.data : (typeof first.body === 'string' ? first.body : '');\nif (!text) { throw new Error('products.csv فاضي أو مش مقروء'); }\n\nconst lines = text.split(/\\r?\\n/).filter(l => l.trim() !== '' && !l.trim().startsWith('#'));\nconst header = lines.shift().split(',').map(h => h.trim());\nconst col = (name) => header.indexOf(name);\nconst need = ['sku', 'model', 'jumia_url', 'noon_url', 'btech_url', '2b_url'];\nfor (const n of need) {\n  if (col(n) === -1) throw new Error('عمود ناقص في products.csv: ' + n);\n}\n\nconst stores = [\n  { key: 'jumia_url', name: 'جوميا' },\n  { key: 'noon_url', name: 'نون' },\n  { key: 'btech_url', name: 'B.TECH' },\n  { key: '2b_url', name: 'تو بي' },\n];\n\nconst out = [];\nfor (const line of lines) {\n  const cells = line.split(',');\n  const sku = (cells[col('sku')] || '').trim();\n  const model = (cells[col('model')] || '').trim();\n  if (!sku) continue;\n  for (const s of stores) {\n    const url = (cells[col(s.key)] || '').trim();\n    if (!url || !/^https?:\\/\\//i.test(url)) continue;\n    out.push({ json: { sku, model, store: s.name, url } });\n  }\n}\nif (out.length === 0) throw new Error('مفيش روابط في products.csv');\nreturn out;"
+      },
+      "id": "d981d98320d982d8",
+      "name": "فك قائمة الأصناف",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -80,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": true
+            }
+          },
+          "timeout": 30000
+        },
+        "sendHeaders": true,
+        "sendQuery": false,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            },
+            {
+              "name": "Accept-Language",
+              "value": "ar-EG,ar;q=0.9,en;q=0.8"
+            },
+            {
+              "name": "Accept",
+              "value": "text/html,application/xhtml+xml"
+            }
+          ]
+        }
+      },
+      "id": "d8a7d981d8aad8ad",
+      "name": "افتح صفحة السعر",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        140,
+        320
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) بيستخرج السعر من صفحة المنتج: JSON-LD بتاع Product الأول، بعدين meta، بعدين نص الصفحة\nconst AR = { '٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9','٫':'.','٬':'' };\n\nfunction clean(raw) {\n  if (raw === null || raw === undefined) return null;\n  let s = String(raw).replace(/[٠-٩٫٬]/g, ch => (AR[ch] !== undefined ? AR[ch] : ch));\n  s = s.replace(/[^\\d.,]/g, '');\n  if (!s) return null;\n  s = s.replace(/,/g, '');\n  const n = Number(s);\n  return Number.isFinite(n) && n > 0 ? n : null;\n}\n\nfunction priceFromJsonLd(html) {\n  const re = /<script[^>]*application\\/ld\\+json[^>]*>([\\s\\S]*?)<\\/script>/gi;\n  let m;\n  while ((m = re.exec(html)) !== null) {\n    let data;\n    try { data = JSON.parse(m[1].trim()); } catch (e) { continue; }\n    const list = Array.isArray(data) ? data : [data];\n    for (const obj of list) {\n      if (!obj || typeof obj !== 'object') continue;\n      const types = [].concat(obj['@type'] || []).map(t => String(t));\n      if (!types.includes('Product')) continue;\n      const offers = [].concat(obj.offers || []);\n      for (const o of offers) {\n        const p = clean(o && (o.price !== undefined ? o.price : (o.lowPrice !== undefined ? o.lowPrice : o.highPrice)));\n        if (p) return p;\n      }\n      const direct = clean(obj.price);\n      if (direct) return direct;\n    }\n  }\n  return null;\n}\n\nconst out = [];\nfor (const item of $input.all()) {\n  const d = item.json;\n  const html = typeof d.data === 'string' ? d.data : (typeof d.body === 'string' ? d.body : '');\n  let price = null;\n  let source = 'none';\n\n  if (html && html.length > 500) {\n    price = priceFromJsonLd(html);\n    if (price) source = 'json-ld';\n\n    if (!price) {\n      const meta = html.match(/itemprop=[\"']price[\"'][^>]*content=[\"']([0-9٠-٩.,]+)[\"']/i)\n                || html.match(/property=[\"']product:price:amount[\"'][^>]*content=[\"']([0-9٠-٩.,]+)[\"']/i)\n                || html.match(/content=[\"']([0-9٠-٩.,]+)[\"'][^>]*itemprop=[\"']price[\"']/i);\n      if (meta) { price = clean(meta[1]); if (price) source = 'meta'; }\n    }\n\n    if (!price) {\n      const t = html.match(/([0-9٠-٩][0-9٠-٩.,]{2,})\\s*(?:جنيه|ج\\.م|EGP|LE)\\b/i);\n      if (t) { price = clean(t[1]); if (price) source = 'page-text'; }\n    }\n  }\n\n  out.push({\n    json: {\n      sku: d.sku,\n      model: d.model,\n      store: d.store,\n      url: d.url,\n      price,\n      source,\n      checked_at: new Date().toISOString().slice(0, 10),\n    },\n  });\n}\nreturn out;"
+      },
+      "id": "d8a7d8b3d8aad8ae",
+      "name": "استخرج السعر",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        360,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "PUT_YOUR_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Latest"
+        },
+        "options": {}
+      },
+      "id": "d8a7d982d8b1d8a7",
+      "name": "اقرا آخر سعر متسجل",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        580,
+        320
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// 3) بيقارن سعر النهاردة بآخر سعر متسجل في شيت Latest\nconst current = $('استخرج السعر').all().map(i => i.json);\nconst previousRows = $input.all().map(i => i.json);\nconst key = (sku, store) => String(sku || '') + '|' + String(store || '');\n\nconst previous = {};\nfor (const row of previousRows) {\n  if (!row || !row.sku) continue;\n  previous[key(row.sku, row.store)] = row;\n}\n\nconst out = [];\nfor (const c of current) {\n  const p = previous[key(c.sku, c.store)];\n  const prevPrice = p ? Number(p.price) || null : null;\n  let change = null;\n  if (prevPrice && c.price) {\n    change = Math.round(((c.price - prevPrice) / prevPrice) * 10000) / 100;\n  }\n  out.push({\n    json: {\n      sku: c.sku,\n      model: c.model,\n      store: c.store,\n      price: c.price,\n      prev_price: prevPrice,\n      change_pct: change,\n      source: c.source,\n      url: c.url,\n      checked_at: c.checked_at,\n    },\n  });\n}\nreturn out;"
+      },
+      "id": "d982d8a7d8b1d986",
+      "name": "قارن بالسعر القديم",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "PUT_YOUR_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "sku": "={{ $json.sku }}",
+            "store": "={{ $json.store }}",
+            "price": "={{ $json.price }}",
+            "checked_at": "={{ $json.checked_at }}",
+            "url": "={{ $json.url }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "d8b3d8acd991d984",
+      "name": "سجّل كل الأسعار في Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1020,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "PUT_YOUR_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Latest"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "sku": "={{ $json.sku }}",
+            "store": "={{ $json.store }}",
+            "model": "={{ $json.model }}",
+            "price": "={{ $json.price }}",
+            "prev_price": "={{ $json.prev_price }}",
+            "change_pct": "={{ $json.change_pct }}",
+            "checked_at": "={{ $json.checked_at }}",
+            "url": "={{ $json.url }}"
+          },
+          "matchingColumns": [
+            "sku",
+            "store"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "d8add8afd991d8ab",
+      "name": "حدّث شيت Latest",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1240,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "change-5",
+              "leftValue": "={{ Math.abs($json.change_pct) }}",
+              "rightValue": 5,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d981d984d8aad8b1",
+      "name": "فلتر: الفرق 5% أو أكتر",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        1460,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "PUT_YOUR_EMAIL",
+        "subject": "=تنبيه سعر: {{ $json.model }} عند {{ $json.store }} ({{ $json.change_pct }}%)",
+        "message": "=فرق {{ $json.change_pct }}% على {{ $json.model }} ({{ $json.sku }}) عند {{ $json.store }}.\nمن {{ $json.prev_price }} إلى {{ $json.price }} جنيه.\n\n{{ $json.url }}",
+        "options": {}
+      },
+      "id": "d8a7d8a8d8b9d8aa",
+      "name": "ابعت تنبيه",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1680,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## إيه اللي بيحصل هنا\n\nكل يوم 8 الصبح: بيقرا products.csv من الريبو، بيفتح صفحة كل منتج عند كل متجر، بيستخرج السعر، بيقارن بآخر سعر في شيت Latest، بيسجّل في Log، وبيبعت تنبيه لو الفرق 5% أو أكتر.\n\n### قبل التفعيل\n1. رابط products.csv في نود «جيب قائمة الأصناف» بيشاور على الريبو ده (ahmed-ghonem/price-watch) — سيبه زي ما هو إلا لو غيّرت اسم الريبو أو عملت fork.\n2. اربط Google Sheets في التلات نودز وحدد الشيت (PUT_YOUR_SHEET_ID).\n3. اربط Gmail وحط إيميلك في نود «ابعت تنبيه».\n4. اعمل تابين في الشيت: Latest و Log بالأعمدة المكتوبة في README.",
+        "height": 420,
+        "width": 420
+      },
+      "id": "d8b7d8b1d98ad982",
+      "name": "طريقة التشغيل",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -520,
+        -60
+      ]
+    }
+  ],
+  "connections": {
+    "كل يوم 8 الصبح": {
+      "main": [
+        [
+          {
+            "node": "جيب قائمة الأصناف",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "جيب قائمة الأصناف": {
+      "main": [
+        [
+          {
+            "node": "فك قائمة الأصناف",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "فك قائمة الأصناف": {
+      "main": [
+        [
+          {
+            "node": "افتح صفحة السعر",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "افتح صفحة السعر": {
+      "main": [
+        [
+          {
+            "node": "استخرج السعر",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "استخرج السعر": {
+      "main": [
+        [
+          {
+            "node": "اقرا آخر سعر متسجل",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "اقرا آخر سعر متسجل": {
+      "main": [
+        [
+          {
+            "node": "قارن بالسعر القديم",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "قارن بالسعر القديم": {
+      "main": [
+        [
+          {
+            "node": "سجّل كل الأسعار في Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "سجّل كل الأسعار في Log": {
+      "main": [
+        [
+          {
+            "node": "حدّث شيت Latest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "حدّث شيت Latest": {
+      "main": [
+        [
+          {
+            "node": "فلتر: الفرق 5% أو أكتر",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "فلتر: الفرق 5% أو أكتر": {
+      "main": [
+        [
+          {
+            "node": "ابعت تنبيه",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
